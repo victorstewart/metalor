@@ -190,6 +190,115 @@ pub(crate) fn qemu_binfmt_registration(rule_name: &str, emulator_path: &str) -> 
         .replace("{interpreter}", emulator_path))
 }
 
+pub(crate) const ROOT_SENTINEL: &str = ".metalor-root";
+
+pub(crate) fn write_runtime_root_sentinel(root: &Path, canonical_prefix: &Path) -> Result<()> {
+    let sentinel_path = prepare_runtime_root_sentinel_path(root)?;
+    fs::write(
+        &sentinel_path,
+        canonical_prefix.as_os_str().as_encoded_bytes(),
+    )
+    .with_context(|| {
+        format!(
+            "failed to write runtime root sentinel {}",
+            sentinel_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Verifies the sentinel written by [`write_runtime_root_sentinel`] and removes
+/// it.
+///
+/// The sentinel records a host path, so it must not stay in the rootfs: it would
+/// be visible to the container command and captured into any artifact or digest
+/// taken from the rootfs afterwards. Each re-exec command writes a fresh one.
+pub(crate) fn consume_runtime_root_sentinel(root: &Path, canonical_prefix: &Path) -> Result<()> {
+    reject_host_symlink_path(root, "container root")?;
+    let sentinel_path = root.join(ROOT_SENTINEL);
+    let metadata = fs::symlink_metadata(&sentinel_path)
+        .with_context(|| format!("missing runtime root sentinel {}", sentinel_path.display()))?;
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "runtime root sentinel {} must not be a symlink",
+            sentinel_path.display()
+        );
+    }
+    if !metadata.is_file() {
+        bail!(
+            "runtime root sentinel {} must be a file",
+            sentinel_path.display()
+        );
+    }
+    let expected = canonical_prefix.as_os_str().as_encoded_bytes();
+    let actual = fs::read(&sentinel_path)
+        .with_context(|| format!("missing runtime root sentinel {}", sentinel_path.display()))?;
+    if actual != expected {
+        bail!(
+            "runtime root sentinel {} did not match the declared runtime root prefix",
+            sentinel_path.display()
+        );
+    }
+    fs::remove_file(&sentinel_path).with_context(|| {
+        format!(
+            "failed to remove runtime root sentinel {}",
+            sentinel_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub(crate) fn reject_host_symlink_path(path: &Path, context: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {} {}", context, path.display()))?;
+    if metadata.file_type().is_symlink() {
+        bail!("{context} {} traverses a symlink", path.display());
+    }
+    Ok(())
+}
+
+fn prepare_runtime_root_sentinel_path(root: &Path) -> Result<PathBuf> {
+    reject_host_symlink_path(root, "container root")?;
+    let sentinel_path = root.join(ROOT_SENTINEL);
+    match fs::symlink_metadata(&sentinel_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!(
+                    "runtime root sentinel {} must not be a symlink",
+                    sentinel_path.display()
+                );
+            }
+            if !metadata.is_file() {
+                bail!(
+                    "runtime root sentinel {} must be a file",
+                    sentinel_path.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&sentinel_path)
+                .with_context(|| {
+                    format!(
+                        "failed to create runtime root sentinel {}",
+                        sentinel_path.display()
+                    )
+                })?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to inspect runtime root sentinel {}",
+                    sentinel_path.display()
+                )
+            });
+        }
+    }
+    Ok(sentinel_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +422,36 @@ mod tests {
         rule.unregister().unwrap();
         assert_eq!(fs::read_to_string(&rule_path).unwrap(), "-1");
         fs::remove_dir_all(&binfmt_dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_root_sentinel_is_consumed_before_the_command_runs() {
+        let prefix = unique_temp_dir("sentinel-prefix");
+        let root = prefix.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let sentinel = root.join(ROOT_SENTINEL);
+
+        // build_*_reexec_command writes it; the isolated runner checks it.
+        write_runtime_root_sentinel(&root, &prefix).unwrap();
+        assert!(sentinel.is_file());
+        consume_runtime_root_sentinel(&root, &prefix).unwrap();
+        assert!(
+            !sentinel.exists(),
+            "runtime root sentinel leaked into the rootfs after verification"
+        );
+
+        let error = consume_runtime_root_sentinel(&root, &prefix).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing runtime root sentinel"),
+            "{error:#}"
+        );
+        assert!(!sentinel.exists());
+
+        write_runtime_root_sentinel(&root, &prefix).unwrap();
+        let other_prefix = unique_temp_dir("sentinel-other-prefix");
+        let error = consume_runtime_root_sentinel(&root, &other_prefix).unwrap_err();
+        assert!(format!("{error:#}").contains("did not match"), "{error:#}");
+        fs::remove_dir_all(&prefix).unwrap();
+        fs::remove_dir_all(&other_prefix).unwrap();
     }
 }

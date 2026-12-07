@@ -1,7 +1,10 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
-use super::linux_support::{container_run_trailing_args, PrivateBinfmtRule};
+use super::linux_support::{
+    consume_runtime_root_sentinel, container_run_trailing_args, reject_host_symlink_path,
+    write_runtime_root_sentinel, PrivateBinfmtRule,
+};
 pub use super::linux_support::{BindMount, ContainerRunCommand};
 use super::{
     build_cell_request_path, write_build_cell_request, BackendCaps, BuildCellResult, BuildCellSpec,
@@ -25,7 +28,6 @@ pub const RUN_HELPER_DIR: &str = "/.metalor-run";
 const ISOLATION_ENV: &str = "METALOR_PRIVATE_NS";
 const RUNTIME_PREFIX_ENV: &str = "METALOR_RUNTIME_ROOT_PREFIX";
 const PARENT_MOUNT_NS_ENV: &str = "METALOR_PARENT_MOUNT_NS";
-const ROOT_SENTINEL: &str = ".metalor-root";
 const BUILD_CELL_WORKSPACE_DIR: &str = "workspace";
 const BINFMT_MISC_DIR: &str = "/proc/sys/fs/binfmt_misc";
 const BUILD_CELL_IMPORTS_DIR: &str = "imports";
@@ -494,7 +496,9 @@ fn ensure_isolated_runtime(command: &ContainerRunCommand) -> Result<()> {
             canonical_prefix.display()
         );
     }
-    ensure_runtime_root_sentinel(&canonical_root, &canonical_prefix)?;
+    // Consume the sentinel once it has been checked so it never leaks into the
+    // command's view of the rootfs or into artifacts captured from it.
+    consume_runtime_root_sentinel(&canonical_root, &canonical_prefix)?;
     Ok(())
 }
 
@@ -909,35 +913,6 @@ fn canonicalize_runtime_root(root: &Path) -> Result<PathBuf> {
     validate_host_absolute_path(root, "container root")?;
     fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize container root {}", root.display()))
-}
-
-fn write_runtime_root_sentinel(root: &Path, canonical_prefix: &Path) -> Result<()> {
-    let sentinel_path = prepare_runtime_root_sentinel_path(root)?;
-    fs::write(
-        &sentinel_path,
-        canonical_prefix.as_os_str().as_encoded_bytes(),
-    )
-    .with_context(|| {
-        format!(
-            "failed to write runtime root sentinel {}",
-            sentinel_path.display()
-        )
-    })?;
-    Ok(())
-}
-
-fn ensure_runtime_root_sentinel(root: &Path, canonical_prefix: &Path) -> Result<()> {
-    let sentinel_path = prepare_runtime_root_sentinel_path(root)?;
-    let expected = canonical_prefix.as_os_str().as_encoded_bytes();
-    let actual = fs::read(&sentinel_path)
-        .with_context(|| format!("missing runtime root sentinel {}", sentinel_path.display()))?;
-    if actual != expected {
-        bail!(
-            "runtime root sentinel {} did not match the declared runtime root prefix",
-            sentinel_path.display()
-        );
-    }
-    Ok(())
 }
 
 fn ensure_private_mount_namespace() -> Result<()> {
@@ -1519,57 +1494,6 @@ fn prepare_host_directory(path: &Path, context: &str) -> Result<PathBuf> {
         }
     }
     Ok(path.to_path_buf())
-}
-
-fn reject_host_symlink_path(path: &Path, context: &str) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect {} {}", context, path.display()))?;
-    if metadata.file_type().is_symlink() {
-        bail!("{context} {} traverses a symlink", path.display());
-    }
-    Ok(())
-}
-
-fn prepare_runtime_root_sentinel_path(root: &Path) -> Result<PathBuf> {
-    reject_host_symlink_path(root, "container root")?;
-    let sentinel_path = root.join(ROOT_SENTINEL);
-    match fs::symlink_metadata(&sentinel_path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                bail!(
-                    "runtime root sentinel {} must not be a symlink",
-                    sentinel_path.display()
-                );
-            }
-            if !metadata.is_file() {
-                bail!(
-                    "runtime root sentinel {} must be a file",
-                    sentinel_path.display()
-                );
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&sentinel_path)
-                .with_context(|| {
-                    format!(
-                        "failed to create runtime root sentinel {}",
-                        sentinel_path.display()
-                    )
-                })?;
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to inspect runtime root sentinel {}",
-                    sentinel_path.display()
-                )
-            });
-        }
-    }
-    Ok(sentinel_path)
 }
 
 fn prepare_container_mount_target(

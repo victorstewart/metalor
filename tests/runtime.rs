@@ -985,6 +985,10 @@ fn executes_hidden_runner_successfully_and_honors_explicit_auto_mount_overrides(
         ],
     );
     assert!(status.success(), "child test failed with {status}");
+    assert!(
+        !runtime_prefix.join("root").join(".metalor-root").exists(),
+        "runtime root sentinel leaked into the rootfs after the run"
+    );
     assert_eq!(
         fs::read_to_string(work_dir.join("pwd")).unwrap(),
         "/work
