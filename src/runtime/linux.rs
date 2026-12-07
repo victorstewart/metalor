@@ -1,7 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
-use super::linux_support::container_run_trailing_args;
+use super::linux_support::{container_run_trailing_args, PrivateBinfmtRule};
 pub use super::linux_support::{BindMount, ContainerRunCommand};
 use super::{
     build_cell_request_path, write_build_cell_request, BackendCaps, BuildCellResult, BuildCellSpec,
@@ -27,6 +27,7 @@ const RUNTIME_PREFIX_ENV: &str = "METALOR_RUNTIME_ROOT_PREFIX";
 const PARENT_MOUNT_NS_ENV: &str = "METALOR_PARENT_MOUNT_NS";
 const ROOT_SENTINEL: &str = ".metalor-root";
 const BUILD_CELL_WORKSPACE_DIR: &str = "workspace";
+const BINFMT_MISC_DIR: &str = "/proc/sys/fs/binfmt_misc";
 const BUILD_CELL_IMPORTS_DIR: &str = "imports";
 const BUILD_CELL_CACHES_DIR: &str = "caches";
 
@@ -453,17 +454,18 @@ fn run_container_command_inner_with_options(
     mount_host_run_devices(command)?;
 
     chroot_into(&command.root)?;
-    let private_binfmt_rule = if let Some(emulator) = &command.emulator {
-        Some(register_private_binfmt(emulator)?)
-    } else {
-        None
+    let private_binfmt_rule = match &command.emulator {
+        Some(emulator) => Some(PrivateBinfmtRule::register(
+            Path::new(BINFMT_MISC_DIR),
+            emulator,
+        )?),
+        None => None,
     };
 
     let result = run_container_process(command, options.limits);
-    let unregister_result = if let Some(rule_name) = &private_binfmt_rule {
-        unregister_private_binfmt(rule_name)
-    } else {
-        Ok(())
+    let unregister_result = match private_binfmt_rule {
+        Some(rule) => rule.unregister(),
+        None => Ok(()),
     };
 
     match (result, unregister_result) {
@@ -1172,59 +1174,6 @@ fn mount_host_run_devices(command: &ContainerRunCommand) -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-fn register_private_binfmt(emulator_path: &str) -> Result<String> {
-    let rule_name = private_binfmt_rule_name(emulator_path)?;
-    let registration = qemu_binfmt_registration(&rule_name, emulator_path)
-        .with_context(|| format!("unsupported emulator path {emulator_path}"))?;
-    fs::write("/proc/sys/fs/binfmt_misc/register", registration)
-        .context("failed to register private binfmt_misc handler for foreign-arch command")?;
-    Ok(rule_name)
-}
-
-fn unregister_private_binfmt(rule_name: &str) -> Result<()> {
-    let rule_path = Path::new("/proc/sys/fs/binfmt_misc").join(rule_name);
-    if rule_path.exists() {
-        fs::write(&rule_path, b"-1").with_context(|| {
-            format!(
-                "failed to unregister private binfmt_misc handler {}",
-                rule_path.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn private_binfmt_rule_name(emulator_path: &str) -> Result<String> {
-    let basename = Path::new(emulator_path)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .with_context(|| format!("invalid emulator path {emulator_path}"))?;
-    let sanitized = basename.replace(|character: char| !character.is_ascii_alphanumeric(), "-");
-    Ok(format!("metalor-{sanitized}-{}", std::process::id()))
-}
-
-fn qemu_binfmt_registration(rule_name: &str, emulator_path: &str) -> Result<String> {
-    let basename = Path::new(emulator_path)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .with_context(|| format!("invalid emulator path {emulator_path}"))?;
-    let rule = match basename {
-        "qemu-aarch64-static" => {
-            ":{name}:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\xb7\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:{interpreter}:FP"
-        }
-        "qemu-riscv64-static" => {
-            ":{name}:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\xf3\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:{interpreter}:FP"
-        }
-        "qemu-x86_64-static" => {
-            ":{name}:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:{interpreter}:FP"
-        }
-        _ => bail!("unsupported emulator path {emulator_path}"),
-    };
-    Ok(rule
-        .replace("{name}", rule_name)
-        .replace("{interpreter}", emulator_path))
 }
 
 fn chroot_into(root: &Path) -> Result<()> {
