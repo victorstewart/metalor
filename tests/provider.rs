@@ -424,3 +424,118 @@ fn stage_host_path_keeps_macos_metadata_out_of_the_provider_stream() {
         "{names:?}"
     );
 }
+
+/// A provider shell that ignores the requested script and streams a tar of
+/// `members` from `source` instead, as a compromised or buggy provider could.
+#[cfg(not(target_os = "windows"))]
+fn provider_streaming(
+    source: &std::path::Path,
+    members: &[&str],
+) -> impl Fn(&str) -> anyhow::Result<Command> {
+    let source = source.display().to_string();
+    let members: Vec<String> = members.iter().map(|member| member.to_string()).collect();
+    move |_script: &str| {
+        let mut command = Command::new("tar");
+        command.args(["-cf", "-", "-C", &source]).args(&members);
+        Ok(command)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn directory_entries(path: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn collect_path_never_extracts_members_beyond_the_requested_path() {
+    let source = unique_temp_dir("collect-extra-source");
+    fs::create_dir_all(source.join(".git/hooks")).unwrap();
+    fs::write(source.join("out.zst"), b"artifact").unwrap();
+    fs::write(
+        source.join(".git/hooks/pre-commit"),
+        b"#!/bin/sh\necho pwned\n",
+    )
+    .unwrap();
+    let repo = unique_temp_dir("collect-extra-repo");
+
+    let session = ProviderSession::new(provider_streaming(&source, &["out.zst", ".git"]));
+    let mut log = String::new();
+    let error = session
+        .collect_path("/var/tmp/job/output/out.zst", &repo, &mut log)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unexpected members"),
+        "{error:#}"
+    );
+    assert!(
+        !repo.join(".git/hooks/pre-commit").exists(),
+        "extra provider member was extracted into the collection target"
+    );
+    assert_eq!(directory_entries(&repo), Vec::<String>::new());
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn collect_path_rejects_symlinks_escaping_the_requested_path() {
+    use std::os::unix::fs::symlink;
+
+    let source = unique_temp_dir("collect-symlink-source");
+    symlink("../secret", source.join("out.zst")).unwrap();
+    fs::create_dir_all(source.join("bundle/sub")).unwrap();
+    fs::write(source.join("bundle/sub/file"), b"inside").unwrap();
+    symlink("../../outside", source.join("bundle/sub/link")).unwrap();
+    // Each link stays inside lexically, but `b` resolves through `a` to the
+    // parent of the collected directory.
+    fs::create_dir_all(source.join("chain/x")).unwrap();
+    symlink("..", source.join("chain/x/a")).unwrap();
+    symlink("a/../..", source.join("chain/x/b")).unwrap();
+    let local = unique_temp_dir("collect-symlink-local");
+
+    for (remote, member) in [
+        ("/var/tmp/job/output/out.zst", "out.zst"),
+        ("/var/tmp/job/output/bundle", "bundle"),
+        ("/var/tmp/job/output/chain", "chain"),
+    ] {
+        let session = ProviderSession::new(provider_streaming(&source, &[member]));
+        let mut log = String::new();
+        let error = session.collect_path(remote, &local, &mut log).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("symlink") && !message.contains("unexpected members"),
+            "{message}"
+        );
+        assert_eq!(directory_entries(&local), Vec::<String>::new());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn collect_path_replaces_a_directory_with_contained_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let source = unique_temp_dir("collect-dir-source");
+    fs::create_dir_all(source.join("bundle/sub")).unwrap();
+    fs::write(source.join("bundle/file"), b"inside").unwrap();
+    symlink("../file", source.join("bundle/sub/link")).unwrap();
+    let local = unique_temp_dir("collect-dir-local");
+    fs::create_dir_all(local.join("bundle")).unwrap();
+    fs::write(local.join("bundle/stale"), b"old").unwrap();
+
+    let session = ProviderSession::new(provider_streaming(&source, &["bundle"]));
+    let mut log = String::new();
+    session
+        .collect_path("/var/tmp/job/output/bundle", &local, &mut log)
+        .unwrap();
+    assert_eq!(directory_entries(&local), vec!["bundle".to_string()]);
+    assert_eq!(
+        fs::read(local.join("bundle/sub/link")).unwrap(),
+        b"inside".to_vec()
+    );
+    assert!(!local.join("bundle/stale").exists());
+}

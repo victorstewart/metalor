@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -459,6 +460,10 @@ where
             .and_then(|value| value.to_str())
             .ok_or_else(|| anyhow!("remote path must have a normal file name: {remote_path}"))?
             .to_string();
+        // Extract into a private staging directory and move only the expected
+        // member into place: whatever else the provider stream contains never
+        // reaches `local_parent`.
+        let staging = CollectStaging::create(local_parent)?;
         pipe_shell_tar_to_host(
             &format!(
                 "tar -cf - -C {parent} {name}",
@@ -469,11 +474,22 @@ where
                 "-xf".to_string(),
                 "-".to_string(),
                 "-C".to_string(),
-                normalize_host_path(local_parent).display().to_string(),
+                normalize_host_path(staging.path()).display().to_string(),
             ],
             |script| self.shell.spawn_shell(script),
             log,
-        )
+        )?;
+        let staged = validate_collected_member(staging.path(), &remote_name)?;
+        let destination = local_parent.join(&remote_name);
+        remove_local_path_if_exists(&destination)?;
+        fs::rename(&staged, &destination).with_context(|| {
+            format!(
+                "failed to move collected {} into {}",
+                staged.display(),
+                destination.display()
+            )
+        })?;
+        Ok(())
     }
 
     pub fn remove_path(&self, remote_path: &str, log: &mut String) -> Result<()> {
@@ -504,6 +520,138 @@ where
             .context("failed to spawn provider shell")?;
         append_output(log, &output);
         Ok(output)
+    }
+}
+
+/// Private directory inside the collection target that receives the raw
+/// provider tar stream; removed with everything left in it when dropped.
+struct CollectStaging {
+    path: PathBuf,
+}
+
+impl CollectStaging {
+    fn create(local_parent: &Path) -> Result<Self> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let path = local_parent.join(format!(
+            ".metalor-collect-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path)
+            .with_context(|| format!("failed to create collect staging {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CollectStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Checks that a provider tar stream unpacked into `staging` produced exactly
+/// the requested member, and that no symlink in it points outside the member.
+fn validate_collected_member(staging: &Path, expected_name: &str) -> Result<PathBuf> {
+    let mut unexpected = Vec::new();
+    for entry in fs::read_dir(staging)
+        .with_context(|| format!("failed to read collect staging {}", staging.display()))?
+    {
+        let entry = entry
+            .with_context(|| format!("failed to read collect staging {}", staging.display()))?;
+        if entry.file_name().to_str() != Some(expected_name) {
+            unexpected.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    if !unexpected.is_empty() {
+        unexpected.sort();
+        bail!(
+            "provider returned unexpected members alongside {expected_name}: {}",
+            unexpected.join(", ")
+        );
+    }
+    let member = staging.join(expected_name);
+    let metadata = fs::symlink_metadata(&member)
+        .with_context(|| format!("provider did not return {expected_name}"))?;
+    if metadata.file_type().is_symlink() {
+        bail!("provider returned {expected_name} as a symlink");
+    }
+    if metadata.is_dir() {
+        let canonical_member = fs::canonicalize(&member)
+            .with_context(|| format!("failed to resolve collected {}", member.display()))?;
+        reject_escaping_symlinks(&canonical_member, &canonical_member, 0)?;
+    }
+    Ok(member)
+}
+
+fn reject_escaping_symlinks(member_root: &Path, directory: &Path, depth: usize) -> Result<()> {
+    for entry in fs::read_dir(directory)
+        .with_context(|| format!("failed to read collected {}", directory.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("failed to read collected {}", directory.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to inspect collected {}", path.display()))?;
+        if file_type.is_symlink() {
+            let target = fs::read_link(&path)
+                .with_context(|| format!("failed to read collected symlink {}", path.display()))?;
+            // Check the target lexically and, when it resolves, by its real
+            // path too, which also catches chains through other symlinks.
+            let resolves_outside = fs::canonicalize(&path)
+                .map(|resolved| !resolved.starts_with(member_root))
+                .unwrap_or(false);
+            if resolves_outside || !symlink_stays_within(depth, &target) {
+                bail!(
+                    "collected symlink {} -> {} escapes the collected path",
+                    path.strip_prefix(member_root).unwrap_or(&path).display(),
+                    target.display()
+                );
+            }
+        } else if file_type.is_dir() {
+            reject_escaping_symlinks(member_root, &path, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a symlink whose parent sits `depth` directories below the member
+/// root resolves, lexically, to a path inside that root.
+fn symlink_stays_within(depth: usize, target: &Path) -> bool {
+    let mut depth = depth;
+    for component in target.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn remove_local_path_if_exists(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path)
+            .with_context(|| format!("failed to replace directory {}", path.display())),
+        Ok(_) => {
+            fs::remove_file(path).with_context(|| format!("failed to replace {}", path.display()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("failed to inspect {}", path.display())),
     }
 }
 
