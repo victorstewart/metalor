@@ -190,3 +190,48 @@ fn macos_worker_support_stages_and_exports_build_outputs() {
         "updated"
     );
 }
+
+#[test]
+fn macos_worker_exports_refuse_symlinked_directories_in_the_job_root() {
+    let job_root = unique_temp_dir("symlink-export-job");
+    let outside = unique_temp_dir("symlink-export-outside");
+    let export_root = unique_temp_dir("symlink-export-dest");
+    fs::write(outside.join("secret.txt"), "host secret\n").unwrap();
+    let export_file = export_root.join("secret.txt");
+
+    let spec = BuildCellSpec {
+        root: HostPath::from(unique_temp_dir("symlink-export-root")),
+        scratch: HostPath::from(unique_temp_dir("symlink-export-scratch")),
+        workspace_path: "/workspace".into(),
+        workspace_seed: WorkspaceSeed::Empty,
+        imports: Vec::new(),
+        caches: Vec::new(),
+        exports: vec![ExportSpec {
+            source: "/workspace/out/secret.txt".into(),
+            destination: HostPath::from(export_file.clone()),
+        }],
+        command: CommandSpec {
+            cwd: "/workspace".into(),
+            executable: "/bin/true".to_string(),
+            argv: Vec::new(),
+        },
+        env: Vec::new(),
+        network: NetworkPolicy::Enabled,
+        limits: Default::default(),
+        cleanup: CleanupPolicy::Always,
+    };
+
+    let job = prepare_job(&job_root, &spec).unwrap();
+    // What a malicious build step could leave behind in its workspace.
+    std::os::unix::fs::symlink(&outside, job.root.join("workspace").join("out")).unwrap();
+
+    let error = copy_worker_exports(&spec, &job, true).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("traverses a symlink"),
+        "{error:#}"
+    );
+    assert!(
+        !export_file.exists(),
+        "export copied a host file through a symlinked workspace directory"
+    );
+}

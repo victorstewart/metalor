@@ -1,7 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
-use super::fs_safety::unpack_tar_archive;
+use super::fs_safety::{reject_symlinked_parents, unpack_tar_archive};
 use crate::runtime::{BuildCellSpec, CommandSpec, WorkspaceSeed};
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
@@ -30,13 +30,19 @@ pub(crate) fn prepare_job_root(job_root: &Path) -> Result<WorkerJobLayout> {
 pub(crate) fn stage_inputs(spec: &BuildCellSpec, layout: &WorkerJobLayout) -> Result<()> {
     stage_workspace_seed(spec, layout)?;
     for import in &spec.imports {
-        copy_path(
-            import.source.as_path(),
-            &cell_host_path(layout, import.destination.as_str())?,
+        let destination = cell_host_path_without_symlinks(
+            layout,
+            import.destination.as_str(),
+            "build import destination",
         )?;
+        copy_path(import.source.as_path(), &destination)?;
     }
     for cache in &spec.caches {
-        let destination = cell_host_path(layout, cache.destination.as_str())?;
+        let destination = cell_host_path_without_symlinks(
+            layout,
+            cache.destination.as_str(),
+            "build cache destination",
+        )?;
         if cache.source.as_path().exists() {
             copy_path(cache.source.as_path(), &destination)?;
         } else {
@@ -73,7 +79,7 @@ pub(crate) fn build_worker_command(
 pub(crate) fn sync_caches(spec: &BuildCellSpec, layout: &WorkerJobLayout) -> Result<()> {
     for cache in &spec.caches {
         copy_path(
-            &cell_host_path(layout, cache.destination.as_str())?,
+            &cell_host_path_without_symlinks(layout, cache.destination.as_str(), "build cache")?,
             cache.source.as_path(),
         )?;
     }
@@ -86,7 +92,8 @@ pub(crate) fn copy_exports(
     command_succeeded: bool,
 ) -> Result<()> {
     for export in &spec.exports {
-        let source = cell_host_path(layout, export.source.as_str())?;
+        let source =
+            cell_host_path_without_symlinks(layout, export.source.as_str(), "build export")?;
         if !source.exists() {
             if command_succeeded {
                 bail!(
@@ -119,6 +126,19 @@ pub(crate) fn cell_host_path(layout: &WorkerJobLayout, cell_path: &str) -> Resul
     if !saw_component {
         return Ok(layout.root.clone());
     }
+    Ok(host)
+}
+
+/// Maps a cell path into the job root, refusing paths whose parent directories
+/// include a symlink the build (or its seed) planted inside the job root.
+fn cell_host_path_without_symlinks(
+    layout: &WorkerJobLayout,
+    cell_path: &str,
+    context: &str,
+) -> Result<PathBuf> {
+    let host = cell_host_path(layout, cell_path)?;
+    reject_symlinked_parents(&layout.root, &host)
+        .with_context(|| format!("{context} {cell_path} traverses a symlink"))?;
     Ok(host)
 }
 

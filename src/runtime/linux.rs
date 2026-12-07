@@ -1,7 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
-use super::fs_safety::unpack_tar_archive;
+use super::fs_safety::{reject_symlinked_parents, unpack_tar_archive};
 use super::linux_support::{
     consume_runtime_root_sentinel, container_run_trailing_args, reject_host_symlink_path,
     write_runtime_root_sentinel, PrivateBinfmtRule,
@@ -815,10 +815,21 @@ fn resolve_export_source(
         best = choose_better_mount(best, candidate, target);
     }
 
-    if let Some(best) = best.filter(|mount| mount_covers(&mount.destination, target)) {
-        return map_mount_source(&best.source, &best.destination, target);
-    }
-    Ok(spec.root.as_path().join(target.trim_start_matches('/')))
+    let (base, source) =
+        if let Some(best) = best.filter(|mount| mount_covers(&mount.destination, target)) {
+            let source = map_mount_source(&best.source, &best.destination, target)?;
+            (best.source, source)
+        } else {
+            (
+                spec.root.as_path().to_path_buf(),
+                spec.root.as_path().join(target.trim_start_matches('/')),
+            )
+        };
+    // The build controls everything below `base`; never follow a symlinked
+    // directory it planted on the way to the export source.
+    reject_symlinked_parents(&base, &source)
+        .with_context(|| format!("build export {target} traverses a symlink"))?;
+    Ok(source)
 }
 
 fn choose_better_mount(

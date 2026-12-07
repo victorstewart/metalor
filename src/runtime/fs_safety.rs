@@ -108,6 +108,19 @@ pub(crate) fn reject_symlinked_components(root: &Path, relative: &Path) -> Resul
     Ok(())
 }
 
+/// Fails unless `path` lies below `root` with no symlink among the directories
+/// between them. The final component may be a symlink: the copy helpers
+/// recreate a symlink rather than follow it.
+pub(crate) fn reject_symlinked_parents(root: &Path, path: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(root)
+        .with_context(|| format!("{} is not below {}", path.display(), root.display()))?;
+    match relative.parent() {
+        Some(parent) => reject_symlinked_components(root, parent),
+        None => Ok(()),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -183,5 +196,30 @@ mod tests {
         );
         assert_eq!(fs::read(workspace.join("README")).unwrap(), b"readme\n");
         fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
+    fn rejects_paths_whose_parent_directories_include_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlinked-parents");
+        let outside = unique_temp_dir("symlinked-parents-outside");
+        fs::write(outside.join("secret"), b"host").unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+        symlink(&outside, root.join("out")).unwrap();
+        symlink("real", root.join("relative")).unwrap();
+
+        for escaped in ["out/secret", "relative/file", "out/missing/file"] {
+            assert!(
+                reject_symlinked_parents(&root, &root.join(escaped)).is_err(),
+                "{escaped} was accepted"
+            );
+        }
+        for allowed in ["real/file", "out", "missing/file", "file"] {
+            reject_symlinked_parents(&root, &root.join(allowed)).unwrap();
+        }
+        assert!(reject_symlinked_parents(&root, &outside.join("secret")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 }

@@ -259,3 +259,33 @@ fn portable_build_cell_stages_imports_syncs_caches_and_exports() {
     );
     assert!(!scratch.exists(), "scratch should be removed after success");
 }
+
+#[test]
+fn finalize_build_cell_refuses_exports_through_symlinked_directories() {
+    let runtime_prefix = unique_temp_dir("symlink-export-prefix");
+    let root = runtime_prefix.join("root");
+    let scratch = runtime_prefix.join("scratch");
+    let outside = unique_temp_dir("symlink-export-outside");
+    let export_file = unique_temp_dir("symlink-export-dest").join("secret.txt");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(scratch.join("workspace")).unwrap();
+    fs::write(outside.join("secret.txt"), "host secret\n").unwrap();
+    // What a malicious build step could leave behind in its workspace.
+    std::os::unix::fs::symlink(&outside, scratch.join("workspace").join("out")).unwrap();
+
+    let mut spec = portable_spec(&root, &scratch);
+    spec.exports = vec![ExportSpec {
+        source: "/workspace/out/secret.txt".into(),
+        destination: HostPath::from(export_file.clone()),
+    }];
+
+    let error = finalize_build_cell(&spec, true).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("traverses a symlink"),
+        "{error:#}"
+    );
+    assert!(
+        !export_file.exists(),
+        "export copied a host file through a symlinked workspace directory"
+    );
+}
