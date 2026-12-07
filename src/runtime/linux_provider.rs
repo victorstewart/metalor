@@ -5,11 +5,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROVIDER_METADATA_FILE: &str = "provider-metadata.env";
@@ -682,50 +683,92 @@ fn pipe_commands(
     let mut producer_child = producer
         .spawn()
         .with_context(|| format!("failed to spawn {producer_label}"))?;
-    let mut consumer_child = consumer
-        .spawn()
-        .with_context(|| format!("failed to spawn {consumer_label}"))?;
-    {
-        let mut producer_stdout = producer_child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("{producer_label} did not expose stdout"))?;
-        let mut consumer_stdin = consumer_child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("{consumer_label} did not expose stdin"))?;
-        let copy_result = io::copy(&mut producer_stdout, &mut consumer_stdin);
-        drop(consumer_stdin);
-        drop(producer_stdout);
-        let producer_output = producer_child
-            .wait_with_output()
-            .with_context(|| format!("failed to wait for {producer_label}"))?;
-        let consumer_output = consumer_child
-            .wait_with_output()
-            .with_context(|| format!("failed to wait for {consumer_label}"))?;
-        append_output(log, &producer_output);
-        append_output(log, &consumer_output);
-        if !producer_output.status.success() {
-            bail!(
-                "{}",
-                prefixed_output_failure_message(producer_label, &producer_output)
-            );
+    let mut consumer_child = match consumer.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = producer_child.kill();
+            let _ = producer_child.wait();
+            return Err(error).with_context(|| format!("failed to spawn {consumer_label}"));
         }
-        if !consumer_output.status.success() {
-            bail!(
-                "{}",
-                prefixed_output_failure_message(consumer_label, &consumer_output)
-            );
-        }
-        if let Err(error) = copy_result {
-            if error.kind() != io::ErrorKind::BrokenPipe {
-                return Err(error).with_context(|| {
-                    format!("failed to pipe {producer_label} into {consumer_label}")
-                });
-            }
-        }
-        return Ok(());
+    };
+    let mut producer_stdout = producer_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("{producer_label} did not expose stdout"))?;
+    let mut consumer_stdin = consumer_child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("{consumer_label} did not expose stdin"))?;
+    // Drain every diagnostic pipe concurrently with the data stream: a child
+    // that fills a pipe nobody reads blocks forever, and with it the copy loop.
+    let producer_stderr = spawn_pipe_drain(producer_child.stderr.take());
+    let consumer_stdout = spawn_pipe_drain(consumer_child.stdout.take());
+    let consumer_stderr = spawn_pipe_drain(consumer_child.stderr.take());
+    let copy_result = io::copy(&mut producer_stdout, &mut consumer_stdin);
+    drop(consumer_stdin);
+    drop(producer_stdout);
+    let producer_status = producer_child
+        .wait()
+        .with_context(|| format!("failed to wait for {producer_label}"))?;
+    let consumer_status = consumer_child
+        .wait()
+        .with_context(|| format!("failed to wait for {consumer_label}"))?;
+    let producer_output = Output {
+        status: producer_status,
+        stdout: Vec::new(),
+        stderr: join_pipe_drain(producer_stderr, producer_label, "stderr")?,
+    };
+    let consumer_output = Output {
+        status: consumer_status,
+        stdout: join_pipe_drain(consumer_stdout, consumer_label, "stdout")?,
+        stderr: join_pipe_drain(consumer_stderr, consumer_label, "stderr")?,
+    };
+    append_output(log, &producer_output);
+    append_output(log, &consumer_output);
+    if !producer_output.status.success() {
+        bail!(
+            "{}",
+            prefixed_output_failure_message(producer_label, &producer_output)
+        );
     }
+    if !consumer_output.status.success() {
+        bail!(
+            "{}",
+            prefixed_output_failure_message(consumer_label, &consumer_output)
+        );
+    }
+    if let Err(error) = copy_result {
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            return Err(error)
+                .with_context(|| format!("failed to pipe {producer_label} into {consumer_label}"));
+        }
+    }
+    Ok(())
+}
+
+type PipeDrain = Option<thread::JoinHandle<io::Result<Vec<u8>>>>;
+
+fn spawn_pipe_drain<R>(pipe: Option<R>) -> PipeDrain
+where
+    R: Read + Send + 'static,
+{
+    pipe.map(|mut pipe| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    })
+}
+
+fn join_pipe_drain(drain: PipeDrain, label: &str, stream: &str) -> Result<Vec<u8>> {
+    let Some(handle) = drain else {
+        return Ok(Vec::new());
+    };
+    handle
+        .join()
+        .map_err(|_| anyhow!("{label} {stream} reader panicked"))?
+        .with_context(|| format!("failed to read {label} {stream}"))
 }
 
 fn shell_quote(value: &str) -> String {

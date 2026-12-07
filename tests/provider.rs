@@ -297,3 +297,67 @@ fn collect_path_reports_child_failure_instead_of_pipe_error() {
         "{message}"
     );
 }
+
+/// Runs `operation` on a worker thread and fails if it does not finish in time,
+/// so a pipe deadlock shows up as a test failure instead of a hung suite.
+#[cfg(not(target_os = "windows"))]
+fn finishes_within<T: Send + 'static>(
+    seconds: u64,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(operation());
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(seconds))
+        .unwrap_or_else(|_| panic!("operation did not finish within {seconds}s (pipe deadlock)"))
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn tar_sync_helpers_drain_chatty_diagnostics_without_deadlocking() {
+    // 200 KB of diagnostics is far beyond a 64 KiB pipe buffer.
+    const CHATTY: &str = "head -c 200000 /dev/zero | tr '\\0' w >&2";
+
+    let local_root = unique_temp_dir("chatty-push");
+    let context = local_root.join("ctx");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(context.join("big.bin"), vec![7u8; 1 << 20]).unwrap();
+    let pushed = finishes_within(30, move || {
+        let session = ProviderSession::new(|_script: &str| -> anyhow::Result<Command> {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("{CHATTY}; cat >/dev/null")]);
+            Ok(command)
+        });
+        let mut log = String::new();
+        session
+            .stage_host_path(&context, "/remote/inputs", false, &mut log)
+            .map(|_| log)
+    });
+    let log = pushed.expect("stage_host_path with a chatty consumer");
+    assert!(log.contains("wwww"), "consumer diagnostics were not logged");
+
+    let remote_parent = unique_temp_dir("chatty-pull-remote");
+    fs::write(remote_parent.join("out.zst"), b"artifact").unwrap();
+    let pulled_parent = unique_temp_dir("chatty-pull-local");
+    let pull_into = pulled_parent.clone();
+    let pulled = finishes_within(30, move || {
+        let remote_parent = remote_parent.display().to_string();
+        let session = ProviderSession::new(move |_script: &str| -> anyhow::Result<Command> {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                &format!("{CHATTY}; tar -cf - -C '{remote_parent}' out.zst"),
+            ]);
+            Ok(command)
+        });
+        let mut log = String::new();
+        session.collect_path("/remote/output/out.zst", &pull_into, &mut log)
+    });
+    pulled.expect("collect_path with a chatty producer");
+    assert_eq!(
+        fs::read(pulled_parent.join("out.zst")).unwrap(),
+        b"artifact"
+    );
+}
