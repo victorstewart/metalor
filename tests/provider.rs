@@ -539,3 +539,24 @@ fn collect_path_replaces_a_directory_with_contained_symlinks() {
     );
     assert!(!local.join("bundle/stale").exists());
 }
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn session_rejects_metadata_values_that_would_break_out_of_the_heredoc() {
+    let runtime_root = unique_temp_dir("metadata-injection");
+    let marker = runtime_root.join("injected");
+    let layout = ProviderRuntimeLayout::new(runtime_root.display().to_string()).unwrap();
+    let mut metadata = layout
+        .metadata(LocalLinuxProviderKind::MacLocal, "metalor", "v2")
+        .unwrap();
+    metadata.identity = format!("metalor\nEOF\ntouch '{}'\ncat <<'EOF'", marker.display());
+
+    let session = ProviderSession::new(local_provider_shell);
+    let mut log = String::new();
+    let error = session
+        .write_runtime_metadata(&metadata, &mut log)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("line breaks"), "{error:#}");
+    assert!(!marker.exists(), "metadata value was executed by the shell");
+    assert!(render_provider_metadata_env(&metadata).is_err());
+}

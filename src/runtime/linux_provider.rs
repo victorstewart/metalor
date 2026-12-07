@@ -94,6 +94,20 @@ pub struct ProviderRuntimeMetadata {
 
 impl ProviderRuntimeMetadata {
     pub fn validate(&self) -> Result<()> {
+        // Each value is rendered as one `key=value` line, including inside the
+        // heredoc written by `ProviderSession::write_runtime_metadata`; a line
+        // break would end the heredoc early and run the rest as shell.
+        for (key, value) in [
+            ("provider_identity", &self.identity),
+            ("runtime_root", &self.runtime_root),
+            ("runtime_layout_version", &self.runtime_layout_version),
+            ("bootstrap_version", &self.bootstrap_version),
+            ("bootstrap_stamp", &self.bootstrap_stamp),
+        ] {
+            if value.contains(['\n', '\r', '\0']) {
+                bail!("{key} must not contain line breaks or NUL bytes: {value:?}");
+            }
+        }
         if self.identity.trim().is_empty() {
             bail!("provider_identity must not be empty");
         }
