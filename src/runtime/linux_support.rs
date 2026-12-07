@@ -14,7 +14,7 @@ use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -299,6 +299,124 @@ fn prepare_runtime_root_sentinel_path(root: &Path) -> Result<PathBuf> {
     Ok(sentinel_path)
 }
 
+pub(crate) fn validate_container_absolute_path(path: &str, context: &str) -> Result<()> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        bail!("{context} must be absolute: {}", path.display());
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!("{context} must not contain '..': {}", path.display())
+            }
+            Component::Prefix(_) => bail!("unsupported {context}: {}", path.display()),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_container_mount_target(
+    root: &Path,
+    destination: &str,
+    expect_directory: bool,
+    context: &str,
+) -> Result<PathBuf> {
+    validate_container_absolute_path(destination, context)?;
+    let relative = destination.trim_start_matches('/');
+    if relative.is_empty() {
+        if expect_directory {
+            return Ok(root.to_path_buf());
+        }
+        bail!("{context} must not be /");
+    }
+
+    let mut current = root.to_path_buf();
+    reject_host_symlink_path(&current, context)?;
+    let components: Vec<_> = Path::new(relative).components().collect();
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(part) = component else {
+            bail!("{context} must be absolute: {destination}");
+        };
+        current.push(part);
+        let is_last = index + 1 == components.len();
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    bail!(
+                        "{context} {} traverses a symlink at {}",
+                        destination,
+                        current.display()
+                    );
+                }
+                if is_last {
+                    if expect_directory && !metadata.is_dir() {
+                        bail!(
+                            "{context} {} already exists as a non-directory at {}",
+                            destination,
+                            current.display()
+                        );
+                    }
+                    if !expect_directory && metadata.is_dir() {
+                        bail!(
+                            "{context} {} already exists as a directory at {}",
+                            destination,
+                            current.display()
+                        );
+                    }
+                } else if !metadata.is_dir() {
+                    bail!(
+                        "{context} {} traverses a non-directory path component at {}",
+                        destination,
+                        current.display()
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if is_last {
+                    if expect_directory {
+                        fs::create_dir(&current).with_context(|| {
+                            format!(
+                                "failed to create mount target directory {}",
+                                current.display()
+                            )
+                        })?;
+                    } else {
+                        fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(&current)
+                            .with_context(|| {
+                                format!("failed to create mount target file {}", current.display())
+                            })?;
+                    }
+                } else {
+                    fs::create_dir(&current).with_context(|| {
+                        format!(
+                            "failed to create intermediate mount target directory {}",
+                            current.display()
+                        )
+                    })?;
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to inspect mount target {}", current.display())
+                });
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Prepares `<root>/proc` for the procfs mount without following a symlink or
+/// non-directory the rootfs may contain there (which would otherwise mount
+/// procfs over a host path).
+pub(crate) fn prepare_proc_mount_target(root: &Path) -> Result<PathBuf> {
+    prepare_container_mount_target(root, "/proc", true, "container proc mount target")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +571,36 @@ mod tests {
         assert!(format!("{error:#}").contains("did not match"), "{error:#}");
         fs::remove_dir_all(&prefix).unwrap();
         fs::remove_dir_all(&other_prefix).unwrap();
+    }
+
+    // Container paths such as `/proc` are only absolute on Unix hosts.
+    #[cfg(unix)]
+    #[test]
+    fn proc_mount_target_never_follows_rootfs_symlinks() {
+        let base = unique_temp_dir("proc-target");
+        let outside = base.join("host-outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let linked_root = base.join("linked-root");
+        fs::create_dir_all(&linked_root).unwrap();
+        std::os::unix::fs::symlink(&outside, linked_root.join("proc")).unwrap();
+        let error = prepare_proc_mount_target(&linked_root).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("traverses a symlink"),
+            "{error:#}"
+        );
+
+        let file_root = base.join("file-root");
+        fs::create_dir_all(&file_root).unwrap();
+        fs::write(file_root.join("proc"), b"not a directory").unwrap();
+        assert!(prepare_proc_mount_target(&file_root).is_err());
+
+        let fresh_root = base.join("fresh-root");
+        fs::create_dir_all(&fresh_root).unwrap();
+        let target = prepare_proc_mount_target(&fresh_root).unwrap();
+        assert_eq!(target, fresh_root.join("proc"));
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

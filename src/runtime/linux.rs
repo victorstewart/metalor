@@ -3,8 +3,9 @@
 
 use super::fs_safety::{reject_symlinked_parents, unpack_tar_archive};
 use super::linux_support::{
-    consume_runtime_root_sentinel, container_run_trailing_args, reject_host_symlink_path,
-    write_runtime_root_sentinel, PrivateBinfmtRule,
+    consume_runtime_root_sentinel, container_run_trailing_args, prepare_container_mount_target,
+    prepare_proc_mount_target, validate_container_absolute_path, write_runtime_root_sentinel,
+    PrivateBinfmtRule,
 };
 pub use super::linux_support::{BindMount, ContainerRunCommand};
 use super::{
@@ -432,8 +433,7 @@ fn run_container_command_inner_with_options(
     fs::create_dir_all(&command.root)?;
     apply_bind_mounts(command)?;
 
-    let proc_dir = command.root.join("proc");
-    fs::create_dir_all(&proc_dir)?;
+    let proc_dir = prepare_proc_mount_target(&command.root)?;
     run_command(
         Command::new("mount")
             .args(["-t", "proc", "proc"])
@@ -441,8 +441,12 @@ fn run_container_command_inner_with_options(
         "mount proc for container command",
     )?;
     if command.emulator.is_some() {
-        let binfmt_dir = command.root.join("proc/sys/fs/binfmt_misc");
-        fs::create_dir_all(&binfmt_dir)?;
+        let binfmt_dir = prepare_container_mount_target(
+            &command.root,
+            BINFMT_MISC_DIR,
+            true,
+            "container binfmt_misc mount target",
+        )?;
         run_command(
             Command::new("mount")
                 .args(["-t", "binfmt_misc", "binfmt_misc"])
@@ -1056,24 +1060,6 @@ fn validate_container_executable(executable: &str) -> Result<()> {
     }
 }
 
-fn validate_container_absolute_path(path: &str, context: &str) -> Result<()> {
-    let path = Path::new(path);
-    if !path.is_absolute() {
-        bail!("{context} must be absolute: {}", path.display());
-    }
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::Normal(_) => {}
-            Component::CurDir => {}
-            Component::ParentDir => {
-                bail!("{context} must not contain '..': {}", path.display())
-            }
-            Component::Prefix(_) => bail!("unsupported {context}: {}", path.display()),
-        }
-    }
-    Ok(())
-}
-
 fn validate_container_destination(destination: &str) -> Result<()> {
     validate_container_absolute_path(destination, "container mount destination")
 }
@@ -1459,99 +1445,6 @@ fn prepare_host_directory(path: &Path, context: &str) -> Result<PathBuf> {
         }
     }
     Ok(path.to_path_buf())
-}
-
-fn prepare_container_mount_target(
-    root: &Path,
-    destination: &str,
-    expect_directory: bool,
-    context: &str,
-) -> Result<PathBuf> {
-    validate_container_absolute_path(destination, context)?;
-    let relative = destination.trim_start_matches('/');
-    if relative.is_empty() {
-        if expect_directory {
-            return Ok(root.to_path_buf());
-        }
-        bail!("{context} must not be /");
-    }
-
-    let mut current = root.to_path_buf();
-    reject_host_symlink_path(&current, context)?;
-    let components: Vec<_> = Path::new(relative).components().collect();
-    for (index, component) in components.iter().enumerate() {
-        let Component::Normal(part) = component else {
-            bail!("{context} must be absolute: {destination}");
-        };
-        current.push(part);
-        let is_last = index + 1 == components.len();
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    bail!(
-                        "{context} {} traverses a symlink at {}",
-                        destination,
-                        current.display()
-                    );
-                }
-                if is_last {
-                    if expect_directory && !metadata.is_dir() {
-                        bail!(
-                            "{context} {} already exists as a non-directory at {}",
-                            destination,
-                            current.display()
-                        );
-                    }
-                    if !expect_directory && metadata.is_dir() {
-                        bail!(
-                            "{context} {} already exists as a directory at {}",
-                            destination,
-                            current.display()
-                        );
-                    }
-                } else if !metadata.is_dir() {
-                    bail!(
-                        "{context} {} traverses a non-directory path component at {}",
-                        destination,
-                        current.display()
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if is_last {
-                    if expect_directory {
-                        fs::create_dir(&current).with_context(|| {
-                            format!(
-                                "failed to create mount target directory {}",
-                                current.display()
-                            )
-                        })?;
-                    } else {
-                        fs::OpenOptions::new()
-                            .create_new(true)
-                            .write(true)
-                            .open(&current)
-                            .with_context(|| {
-                                format!("failed to create mount target file {}", current.display())
-                            })?;
-                    }
-                } else {
-                    fs::create_dir(&current).with_context(|| {
-                        format!(
-                            "failed to create intermediate mount target directory {}",
-                            current.display()
-                        )
-                    })?;
-                }
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to inspect mount target {}", current.display())
-                });
-            }
-        }
-    }
-    Ok(current)
 }
 
 unsafe extern "C" {
