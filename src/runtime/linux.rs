@@ -1,6 +1,8 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
+use super::linux_support::container_run_trailing_args;
+pub use super::linux_support::{BindMount, ContainerRunCommand};
 use super::{
     build_cell_request_path, write_build_cell_request, BackendCaps, BuildCellResult, BuildCellSpec,
     CacheSpec, CleanupPolicy, ExportSpec, ImportSpec, NetworkPolicy, ResourceLimits, WorkspaceSeed,
@@ -27,24 +29,6 @@ const ROOT_SENTINEL: &str = ".metalor-root";
 const BUILD_CELL_WORKSPACE_DIR: &str = "workspace";
 const BUILD_CELL_IMPORTS_DIR: &str = "imports";
 const BUILD_CELL_CACHES_DIR: &str = "caches";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BindMount {
-    pub source: PathBuf,
-    pub destination: String,
-    pub read_only: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContainerRunCommand {
-    pub root: PathBuf,
-    pub cwd: String,
-    pub mounts: Vec<BindMount>,
-    pub env: Vec<(String, String)>,
-    pub emulator: Option<String>,
-    pub executable: String,
-    pub argv: Vec<String>,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinuxNamespaceBackend {
@@ -188,35 +172,7 @@ pub fn build_unshare_reexec_command_with_backend(
     validate_container_request(command)?;
     let canonical_prefix = canonicalize_runtime_root_prefix(runtime_root_prefix)?;
     let canonical_root = prepare_runtime_root(&command.root, &canonical_prefix)?;
-    let mut trailing_args = vec![
-        String::from("--root"),
-        canonical_root.display().to_string(),
-        String::from("--cwd"),
-        command.cwd.clone(),
-    ];
-    for mount in &command.mounts {
-        trailing_args.push(String::from("--mount-source"));
-        trailing_args.push(mount.source.display().to_string());
-        trailing_args.push(String::from("--mount-dest"));
-        trailing_args.push(mount.destination.clone());
-        trailing_args.push(String::from("--mount-mode"));
-        trailing_args.push(if mount.read_only {
-            String::from("ro")
-        } else {
-            String::from("rw")
-        });
-    }
-    for (key, value) in &command.env {
-        trailing_args.push(String::from("--env"));
-        trailing_args.push(format!("{key}={value}"));
-    }
-    if let Some(emulator) = &command.emulator {
-        trailing_args.push(String::from("--emulator"));
-        trailing_args.push(emulator.clone());
-    }
-    trailing_args.push(String::from("--executable"));
-    trailing_args.push(command.executable.clone());
-    trailing_args.extend(command.argv.iter().cloned());
+    let trailing_args = container_run_trailing_args(&canonical_root, command);
 
     build_isolation_reexec_command(
         current_exe,

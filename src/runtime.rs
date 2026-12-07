@@ -3,6 +3,7 @@
 
 mod caps;
 pub mod linux_provider;
+mod linux_support;
 mod portable;
 mod protocol;
 #[cfg(any(target_os = "macos", target_os = "windows"))]

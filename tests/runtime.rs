@@ -213,6 +213,7 @@ fn builds_unshare_reexec_command_for_the_hidden_runner() {
         "/.metalor-run/qemu-aarch64-static".to_string(),
         "--executable".to_string(),
         "/bin/sh".to_string(),
+        "--".to_string(),
         "-lc".to_string(),
         "echo hi".to_string(),
     ];
