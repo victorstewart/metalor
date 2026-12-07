@@ -1,13 +1,13 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
+use super::fs_safety::unpack_tar_archive;
 use crate::runtime::{BuildCellSpec, CommandSpec, WorkspaceSeed};
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use tar::Archive;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct WorkerJobLayout {
@@ -213,52 +213,6 @@ fn unpack_workspace_archive(archive_path: &Path, destination: &Path) -> Result<(
             archive_path.display()
         );
     }
-}
-
-fn unpack_tar_archive<R: std::io::Read>(
-    reader: R,
-    archive_path: &Path,
-    destination: &Path,
-) -> Result<()> {
-    let mut archive = Archive::new(reader);
-    for entry in archive
-        .entries()
-        .with_context(|| format!("failed to read tar archive {}", archive_path.display()))?
-    {
-        let mut entry = entry
-            .with_context(|| format!("failed to read tar entry from {}", archive_path.display()))?;
-        let entry_path = entry.path().with_context(|| {
-            format!(
-                "failed to read tar entry path from {}",
-                archive_path.display()
-            )
-        })?;
-        for component in entry_path.components() {
-            match component {
-                Component::Normal(_) | Component::CurDir => {}
-                Component::RootDir | Component::ParentDir | Component::Prefix(_) => {
-                    bail!(
-                        "workspace archive {} contained an unsafe path {}",
-                        archive_path.display(),
-                        entry_path.display()
-                    );
-                }
-            }
-        }
-        let target = destination.join(entry_path.as_ref());
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        entry.unpack(&target).with_context(|| {
-            format!(
-                "failed to unpack {} into {}",
-                archive_path.display(),
-                target.display()
-            )
-        })?;
-    }
-    Ok(())
 }
 
 fn copy_directory_contents(source: &Path, destination: &Path) -> Result<()> {

@@ -1,6 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
+use super::fs_safety::unpack_tar_archive;
 use super::linux_support::{
     consume_runtime_root_sentinel, container_run_trailing_args, reject_host_symlink_path,
     write_runtime_root_sentinel, PrivateBinfmtRule,
@@ -22,7 +23,6 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Mutex, OnceLock};
-use tar::Archive;
 
 pub const RUN_HELPER_DIR: &str = "/.metalor-run";
 const ISOLATION_ENV: &str = "METALOR_PRIVATE_NS";
@@ -1250,52 +1250,6 @@ fn unpack_workspace_archive(archive_path: &Path, destination: &Path) -> Result<(
             archive_path.display()
         );
     }
-}
-
-fn unpack_tar_archive<R: std::io::Read>(
-    reader: R,
-    archive_path: &Path,
-    destination: &Path,
-) -> Result<()> {
-    let mut archive = Archive::new(reader);
-    for entry in archive
-        .entries()
-        .with_context(|| format!("failed to read tar archive {}", archive_path.display()))?
-    {
-        let mut entry = entry
-            .with_context(|| format!("failed to read tar entry from {}", archive_path.display()))?;
-        let entry_path = entry.path().with_context(|| {
-            format!(
-                "failed to read tar entry path from {}",
-                archive_path.display()
-            )
-        })?;
-        for component in entry_path.components() {
-            match component {
-                Component::Normal(_) | Component::CurDir => {}
-                Component::RootDir | Component::ParentDir | Component::Prefix(_) => {
-                    bail!(
-                        "workspace archive {} contained an unsafe path {}",
-                        archive_path.display(),
-                        entry_path.display()
-                    );
-                }
-            }
-        }
-        let target = destination.join(entry_path.as_ref());
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        entry.unpack(&target).with_context(|| {
-            format!(
-                "failed to unpack {} into {}",
-                archive_path.display(),
-                target.display()
-            )
-        })?;
-    }
-    Ok(())
 }
 
 fn copy_directory_contents(source: &Path, destination: &Path) -> Result<()> {

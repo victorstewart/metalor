@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod caps;
+mod fs_safety;
 pub mod linux_provider;
 mod linux_support;
 mod portable;
