@@ -421,14 +421,19 @@ where
                 parent = shell_quote(remote_parent),
             )
         };
+        let mut tar_args: Vec<String> = host_tar_create_metadata_args()
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        tar_args.extend([
+            "-cf".to_string(),
+            "-".to_string(),
+            "-C".to_string(),
+            normalize_host_path(parent).display().to_string(),
+            name,
+        ]);
         pipe_host_tar_to_shell(
-            &[
-                "-cf".to_string(),
-                "-".to_string(),
-                "-C".to_string(),
-                normalize_host_path(parent).display().to_string(),
-                name,
-            ],
+            &tar_args,
             &provider_script,
             |script| self.shell.spawn_shell(script),
             log,
@@ -622,6 +627,36 @@ fn normalize_host_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Extra `tar -c` flags that keep host-only metadata out of archives streamed
+/// into the Linux provider.
+///
+/// macOS bsdtar records extended attributes (for example
+/// `com.apple.provenance`) as pax `xattr` headers and AppleDouble `._*`
+/// members. They are meaningless inside the provider and make GNU tar warn for
+/// every member. GNU tar neither writes them by default nor accepts
+/// `--no-mac-metadata`, so the flags are only passed to bsdtar.
+fn host_tar_create_metadata_args() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        static HOST_TAR_IS_BSDTAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HOST_TAR_IS_BSDTAR.get_or_init(host_tar_is_bsdtar) {
+            return &["--no-mac-metadata", "--no-xattrs"];
+        }
+    }
+    &[]
+}
+
+#[cfg(target_os = "macos")]
+fn host_tar_is_bsdtar() -> bool {
+    Command::new("tar")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).contains("bsdtar"))
+        .unwrap_or(false)
+}
+
 fn pipe_host_tar_to_shell<F>(
     tar_args: &[String],
     provider_script: &str,
@@ -638,6 +673,9 @@ where
     let mut producer = Command::new("tar");
     producer
         .args(tar_args)
+        // macOS tar would otherwise ship AppleDouble `._*` members for files
+        // carrying extended attributes into the Linux provider.
+        .env("COPYFILE_DISABLE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -361,3 +361,66 @@ fn tar_sync_helpers_drain_chatty_diagnostics_without_deadlocking() {
         b"artifact"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stage_host_path_keeps_macos_metadata_out_of_the_provider_stream() {
+    use std::io::Read;
+
+    let local_root = unique_temp_dir("mac-metadata");
+    let context = local_root.join("ctx");
+    fs::create_dir_all(&context).unwrap();
+    let tagged = context.join("tagged.txt");
+    fs::write(&tagged, "payload\n").unwrap();
+    let status = Command::new("xattr")
+        .args(["-w", "com.example.metalor-test", "value"])
+        .arg(&tagged)
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to set an xattr on {tagged:?}");
+
+    let captured = local_root.join("stream.tar");
+    let capture_path = captured.display().to_string();
+    let session = ProviderSession::new(move |_script: &str| -> anyhow::Result<Command> {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("cat > '{capture_path}'")]);
+        Ok(command)
+    });
+    let mut log = String::new();
+    session
+        .stage_host_path(&context, "/remote/inputs", false, &mut log)
+        .unwrap();
+
+    let bytes = fs::read(&captured).unwrap();
+    let mut archive = tar::Archive::new(bytes.as_slice());
+    let entries = archive.entries().unwrap().raw(true);
+    let mut names = Vec::new();
+    for entry in entries {
+        let mut entry = entry.unwrap();
+        let name = entry.path().unwrap().display().to_string();
+        assert!(
+            !entry
+                .path()
+                .unwrap()
+                .components()
+                .any(|part| part.as_os_str().to_string_lossy().starts_with("._")),
+            "AppleDouble member {name} leaked into the provider stream"
+        );
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_pax_local_extensions() || entry_type.is_pax_global_extensions() {
+            let mut records = Vec::new();
+            entry.read_to_end(&mut records).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&records).contains("xattr."),
+                "xattr pax header leaked into the provider stream: {}",
+                String::from_utf8_lossy(&records)
+            );
+        } else {
+            names.push(name);
+        }
+    }
+    assert!(
+        names.iter().any(|name| name == "ctx/tagged.txt"),
+        "{names:?}"
+    );
+}
