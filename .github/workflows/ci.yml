@@ -44,7 +44,14 @@ jobs:
             os: ubuntu-latest
             setup: |
               sudo apt-get update
-              sudo apt-get install -y skopeo umoci qemu-user-static
+              sudo apt-get install -y skopeo umoci qemu-user-binfmt
+              # Ubuntu's qemu-user binaries are static. Metalor looks them up by their older names.
+              qemu_bin="$RUNNER_TEMP/metalor-qemu-bin"
+              mkdir -p "$qemu_bin"
+              for arch in aarch64 riscv64 x86_64; do
+                ln -s "$(command -v "qemu-$arch")" "$qemu_bin/qemu-$arch-static"
+              done
+              echo "$qemu_bin" >> "$GITHUB_PATH"
             command: |
               set -euo pipefail
               log="$(mktemp)"
